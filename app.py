@@ -4,6 +4,7 @@ import pandas as pd
 import os
 import yfinance as yf
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 # ===== 定数 =====
 BASE_DIR = os.path.dirname(__file__)
@@ -166,6 +167,8 @@ st.set_page_config(page_title='先物当日モニター', layout='wide')
 
 _ensure_csv()
 
+today_jst = datetime.now(ZoneInfo("Asia/Tokyo")).date()
+
 st.header('先物当日モニター')
 st.info(
     'この画面は、日中の先物価格を手入力または一部自動取得し、9:30時点の勢い、寄り天警戒、'
@@ -176,7 +179,7 @@ st.info(
 )
 
 rt_df = load_realtime()
-today_str = datetime.today().strftime('%Y-%m-%d')
+today_str = today_jst.strftime('%Y-%m-%d')
 today_row = None
 if not rt_df.empty:
     today_rows = rt_df[rt_df['date'].astype(str).str[:10] == today_str]
@@ -262,7 +265,7 @@ st.subheader('価格入力（手入力・自動取得値を確認して保存）
 with st.form('realtime_form'):
     rc1, rc2, rc3 = st.columns(3)
     with rc1:
-        ri_date = st.date_input('日付', value=datetime.today())
+        ri_date = st.date_input('日付', value=today_jst)
         ri_845  = st.number_input('8:45 価格',  value=float(_v('price_845')  or 0), step=1.0)
         ri_900  = st.number_input('9:00 価格',  value=float(_v('price_900')  or 0), step=1.0)
         ri_930  = st.number_input('9:30 価格',  value=float(_v('price_930')  or 0), step=1.0)
@@ -387,6 +390,6 @@ with st.expander('過去の記録を見る', expanded=False):
         st.download_button(
             label='CSVダウンロード',
             data=csv_bytes,
-            file_name=f'futures_monitor_{datetime.today().strftime("%Y%m%d")}.csv',
+            file_name=f'futures_monitor_{today_jst.strftime("%Y%m%d")}.csv',
             mime='text/csv',
         )
