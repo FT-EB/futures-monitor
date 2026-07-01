@@ -1,0 +1,392 @@
+# -*- coding: utf-8 -*-
+import streamlit as st
+import pandas as pd
+import os
+import yfinance as yf
+from datetime import datetime
+
+# ===== 定数 =====
+BASE_DIR = os.path.dirname(__file__)
+REALTIME_CSV_PATH = os.path.join(BASE_DIR, 'futures_realtime_check.csv')
+
+REALTIME_COLS = [
+    'date', 'price_845', 'price_900', 'price_930', 'price_1000',
+    'price_now', 'high_day', 'low_day',
+    'nasdaq_memo', 'usdjpy_memo', 'judgment_memo',
+    'saved_at', 'created_at', 'updated_at'
+]
+
+
+# ===== CSV操作 =====
+def load_realtime():
+    try:
+        df = pd.read_csv(REALTIME_CSV_PATH, parse_dates=['date'])
+        for c in REALTIME_COLS:
+            if c not in df.columns:
+                df[c] = None
+        return df[REALTIME_COLS]
+    except Exception:
+        return pd.DataFrame(columns=REALTIME_COLS)
+
+
+def save_realtime(df):
+    df.to_csv(REALTIME_CSV_PATH, index=False)
+
+
+def _ensure_csv():
+    if not os.path.exists(REALTIME_CSV_PATH):
+        pd.DataFrame(columns=REALTIME_COLS).to_csv(REALTIME_CSV_PATH, index=False)
+
+
+# ===== 自動取得 =====
+def fetch_realtime_auto():
+    result = {'nikkei': None, 'nasdaq': None, 'usdjpy': None}
+    try:
+        for tk in ['NK=F', 'NI225.F', 'JP225', '^N225']:
+            try:
+                h = yf.Ticker(tk).history(period='2d')
+                if h is not None and not h.empty:
+                    result['nikkei'] = {'price': float(h['Close'].iloc[-1]), 'ticker': tk}
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        h = yf.Ticker('^IXIC').history(period='2d')
+        if h is not None and not h.empty and len(h) >= 2:
+            cur = float(h['Close'].iloc[-1])
+            prev = float(h['Close'].iloc[-2])
+            pct = (cur - prev) / prev * 100
+            direction = 'プラス圏' if pct >= 0 else '弱い'
+            result['nasdaq'] = {'price': cur, 'pct': pct, 'memo': f'NASDAQ先物：{pct:+.2f}%で{direction}'}
+    except Exception:
+        pass
+    try:
+        h = yf.Ticker('JPY=X').history(period='2d')
+        if h is not None and not h.empty and len(h) >= 2:
+            cur = float(h['Close'].iloc[-1])
+            prev = float(h['Close'].iloc[-2])
+            pct = (cur - prev) / prev * 100
+            direction = '円安寄り' if pct > 0 else '円高方向に注意'
+            result['usdjpy'] = {'price': cur, 'pct': pct, 'memo': f'ドル円：{cur:.2f}円、{direction}'}
+    except Exception:
+        pass
+    return result
+
+
+# ===== 判定ロジック =====
+def judge_realtime_v2(p845, p900, p930, p_now, high_d, low_d):
+    judgments = []
+    summary_tags = []
+
+    def valid(v):
+        return v is not None and v > 0
+
+    if valid(p930) and valid(p845) and valid(p900):
+        if p930 > p845 and p930 >= p900:
+            judgments.append(('success', '【上昇継続候補】9:30価格が8:45・9:00価格を上回っています。寄り後の勢いが維持されている可能性があります。'))
+            summary_tags.append('上昇継続候補')
+        elif p930 > p845 and p930 < p900:
+            judgments.append(('warning', '【上昇後失速注意】9:30価格は8:45より上ですが、9:00より下落しています。寄り付き後に失速している可能性があります。'))
+            summary_tags.append('上昇後失速注意')
+        elif p930 < p845:
+            judgments.append(('warning', '【寄り天警戒】9:30価格が8:45価格を下回っています。寄り天になった可能性があります。新規買いは慎重に確認してください。'))
+            summary_tags.append('寄り天警戒')
+
+    if valid(p930) and valid(high_d):
+        drop_from_high_930 = high_d - p930
+        if drop_from_high_930 >= 500:
+            judgments.append(('warning', f'【9:30時点で高値から大きく失速】日中高値から9:30価格まで {drop_from_high_930:,.0f} 円下落しています。'))
+            summary_tags.append('9:30高値失速')
+
+    if valid(p930) and valid(low_d):
+        recover_from_low_930 = p930 - low_d
+        if recover_from_low_930 >= 500:
+            judgments.append(('info', f'【9:30時点で安値から反発候補】日中安値から9:30価格まで {recover_from_low_930:,.0f} 円戻しています。'))
+            summary_tags.append('9:30安値反発候補')
+
+    if valid(p_now) and valid(high_d):
+        drop_from_high_now = high_d - p_now
+        if drop_from_high_now >= 500:
+            judgments.append(('warning', f'【現在価格は高値から大きく下落中】日中高値から現在価格まで {drop_from_high_now:,.0f} 円下落しています。戻り売り警戒。'))
+            summary_tags.append('高値から大幅下落中')
+
+    if valid(p_now) and valid(low_d):
+        recover_from_low_now = p_now - low_d
+        if recover_from_low_now >= 500:
+            judgments.append(('info', f'【現在価格は安値から反発中】日中安値から現在価格まで {recover_from_low_now:,.0f} 円戻しています。'))
+            summary_tags.append('安値から反発中')
+
+    if valid(p_now) and valid(p930):
+        if p_now < p930:
+            judgments.append(('warning', f'【9:30後に失速】9:30価格から現在価格まで {p930 - p_now:,.0f} 円下落しています。'))
+            summary_tags.append('9:30後失速')
+        elif p_now > p930:
+            judgments.append(('info', f'【9:30後に上昇継続】9:30価格から現在価格まで {p_now - p930:,.0f} 円上昇しています。'))
+            summary_tags.append('9:30後上昇継続')
+
+    if valid(high_d) and valid(low_d) and high_d < low_d:
+        judgments.append(('warning', '⚠️ 日中高値が日中安値より低い値になっています。入力値を確認してください。'))
+
+    if not judgments:
+        if not (valid(p845) or valid(p930)):
+            judgments.append(('caption', '8:45・9:00・9:30価格を入力すると判定が表示されます。'))
+        else:
+            judgments.append(('success', '現時点では特段の警戒シグナルはありません。引き続き価格の動きを確認してください。'))
+
+    return judgments, summary_tags
+
+
+def make_summary_comment(tags, p930, p845, high_d, low_d, p_now):
+    lines = []
+    if '上昇継続候補' in tags:
+        if '高値から大幅下落中' in tags:
+            lines.append('9:30時点では上昇継続候補ですが、高値からの失速幅が大きいため、買いは慎重に確認してください。')
+        elif '9:30後失速' in tags:
+            lines.append('9:30時点では上昇継続候補でしたが、その後失速しています。追いかけ買いは避けてください。')
+        elif '9:30後上昇継続' in tags:
+            lines.append('9:30後も現在価格が上昇しており、上昇継続候補です。ただし市場環境シナリオ、急落予兆スコア、証拠金維持率も確認してください。')
+        else:
+            lines.append('9:30時点では上昇継続候補です。指値と損切りを先に決めて慎重に判断してください。')
+    if '寄り天警戒' in tags:
+        lines.append('9:30時点で寄り天警戒です。新規買いは見送り優先です。')
+    if '上昇後失速注意' in tags:
+        lines.append('寄り付き後に失速しています。9:00以降の動きを引き続き確認してください。')
+    if '安値から反発中' in tags and '高値から大幅下落中' not in tags:
+        lines.append('安値から反発していますが、高値更新できていないため戻り売りには注意してください。')
+    if not lines:
+        lines.append('判定材料が不足しています。価格を入力するとコメントが表示されます。')
+    lines.append('この判定は売買サインではありません。市場環境シナリオ、急落予兆スコア、9:30実測、証拠金維持率、実際の板・出来高を合わせて判断してください。')
+    return lines
+
+
+# ===== メイン =====
+st.set_page_config(page_title='先物当日モニター', layout='wide')
+
+_ensure_csv()
+
+st.header('先物当日モニター')
+st.info(
+    'この画面は、日中の先物価格を手入力または一部自動取得し、9:30時点の勢い、寄り天警戒、'
+    '下げ止まり候補、9:30後の失速などを確認するための画面です。\n'
+    '売買判断を断定するものではなく、見送り・小ロット・攻める判断の補助として使います。\n\n'
+    '⚠️ Streamlit Community Cloud では再起動のたびに保存データがリセットされます。'
+    '記録を永続化したい場合はCSVダウンロード機能をご利用ください。'
+)
+
+rt_df = load_realtime()
+today_str = datetime.today().strftime('%Y-%m-%d')
+today_row = None
+if not rt_df.empty:
+    today_rows = rt_df[rt_df['date'].astype(str).str[:10] == today_str]
+    if not today_rows.empty:
+        today_row = today_rows.iloc[-1].to_dict()
+
+
+def _v(col):
+    if today_row and today_row.get(col) not in (None, '', 0, 0.0):
+        try:
+            v = float(today_row[col])
+            return v if v > 0 else None
+        except Exception:
+            pass
+    return None
+
+
+def _s(col):
+    if today_row and today_row.get(col) not in (None, ''):
+        return str(today_row[col])
+    return ''
+
+
+# --- 自動取得 ---
+st.subheader('自動取得')
+auto_col1, auto_col2, auto_col3, auto_col4 = st.columns(4)
+
+if auto_col1.button('現在価格を自動取得'):
+    with st.spinner('日経先物を取得中...'):
+        r = fetch_realtime_auto()
+    if r['nikkei']:
+        st.session_state['rt_auto_nikkei'] = r['nikkei']['price']
+        st.success(f"日経先物（{r['nikkei']['ticker']}）：{r['nikkei']['price']:,.0f}")
+    else:
+        st.warning('日経先物の取得に失敗しました。手入力してください。')
+
+if auto_col2.button('NASDAQ先物を自動取得'):
+    with st.spinner('NASDAQを取得中...'):
+        r = fetch_realtime_auto()
+    if r['nasdaq']:
+        st.session_state['rt_auto_nasdaq_memo'] = r['nasdaq']['memo']
+        st.success(r['nasdaq']['memo'])
+    else:
+        st.warning('NASDAQの取得に失敗しました。手入力してください。')
+
+if auto_col3.button('ドル円を自動取得'):
+    with st.spinner('ドル円を取得中...'):
+        r = fetch_realtime_auto()
+    if r['usdjpy']:
+        st.session_state['rt_auto_usdjpy_memo'] = r['usdjpy']['memo']
+        st.success(r['usdjpy']['memo'])
+    else:
+        st.warning('ドル円の取得に失敗しました。手入力してください。')
+
+if auto_col4.button('まとめて自動入力'):
+    with st.spinner('各データを取得中...'):
+        r = fetch_realtime_auto()
+    msgs = []
+    if r['nikkei']:
+        st.session_state['rt_auto_nikkei'] = r['nikkei']['price']
+        msgs.append(f"日経先物（{r['nikkei']['ticker']}）：{r['nikkei']['price']:,.0f}")
+    else:
+        msgs.append('日経先物：取得失敗（手入力してください）')
+    if r['nasdaq']:
+        st.session_state['rt_auto_nasdaq_memo'] = r['nasdaq']['memo']
+        msgs.append(r['nasdaq']['memo'])
+    else:
+        msgs.append('NASDAQ：取得失敗')
+    if r['usdjpy']:
+        st.session_state['rt_auto_usdjpy_memo'] = r['usdjpy']['memo']
+        msgs.append(r['usdjpy']['memo'])
+    else:
+        msgs.append('ドル円：取得失敗')
+    for m in msgs:
+        st.write(m)
+
+init_price_now   = st.session_state.get('rt_auto_nikkei')      or _v('price_now') or 0.0
+init_nasdaq_memo = st.session_state.get('rt_auto_nasdaq_memo') or _s('nasdaq_memo')
+init_usdjpy_memo = st.session_state.get('rt_auto_usdjpy_memo') or _s('usdjpy_memo')
+
+# --- 手入力フォーム ---
+st.subheader('価格入力（手入力・自動取得値を確認して保存）')
+with st.form('realtime_form'):
+    rc1, rc2, rc3 = st.columns(3)
+    with rc1:
+        ri_date = st.date_input('日付', value=datetime.today())
+        ri_845  = st.number_input('8:45 価格',  value=float(_v('price_845')  or 0), step=1.0)
+        ri_900  = st.number_input('9:00 価格',  value=float(_v('price_900')  or 0), step=1.0)
+        ri_930  = st.number_input('9:30 価格',  value=float(_v('price_930')  or 0), step=1.0)
+    with rc2:
+        ri_1000 = st.number_input('10:00 価格', value=float(_v('price_1000') or 0), step=1.0)
+        ri_now  = st.number_input('現在価格（自動取得した場合はここに反映）', value=float(init_price_now), step=1.0)
+        ri_high = st.number_input('日中高値',   value=float(_v('high_day')   or 0), step=1.0)
+        ri_low  = st.number_input('日中安値',   value=float(_v('low_day')    or 0), step=1.0)
+    with rc3:
+        ri_nasdaq = st.text_area('NASDAQ先物メモ', value=init_nasdaq_memo)
+        ri_usdjpy = st.text_area('ドル円メモ',     value=init_usdjpy_memo)
+        ri_memo   = st.text_area('判断メモ',       value=_s('judgment_memo'))
+    ri_submit = st.form_submit_button('保存')
+
+if ri_submit:
+    now_ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    new_row = {
+        'date':          pd.Timestamp(ri_date),
+        'price_845':     ri_845  if ri_845  > 0 else None,
+        'price_900':     ri_900  if ri_900  > 0 else None,
+        'price_930':     ri_930  if ri_930  > 0 else None,
+        'price_1000':    ri_1000 if ri_1000 > 0 else None,
+        'price_now':     ri_now  if ri_now  > 0 else None,
+        'high_day':      ri_high if ri_high > 0 else None,
+        'low_day':       ri_low  if ri_low  > 0 else None,
+        'nasdaq_memo':   ri_nasdaq,
+        'usdjpy_memo':   ri_usdjpy,
+        'judgment_memo': ri_memo,
+        'saved_at':      now_ts,
+        'created_at':    (today_row.get('created_at') if today_row else None) or now_ts,
+        'updated_at':    now_ts,
+    }
+    rt_df = pd.concat([rt_df, pd.DataFrame([new_row])], ignore_index=True)
+    rt_df = rt_df.drop_duplicates(subset=['date'], keep='last')
+    rt_df = rt_df.sort_values('date').reset_index(drop=True)
+    save_realtime(rt_df)
+    st.success('保存しました。')
+    today_row = new_row
+    for k in ('rt_auto_nikkei', 'rt_auto_nasdaq_memo', 'rt_auto_usdjpy_memo'):
+        st.session_state.pop(k, None)
+
+# ===== 判定表示 =====
+def _pv(col):
+    if today_row and today_row.get(col) not in (None, '', 0, 0.0):
+        try:
+            v = float(today_row[col])
+            return v if v > 0 else None
+        except Exception:
+            pass
+    return None
+
+
+p845   = _pv('price_845')
+p900   = _pv('price_900')
+p930   = _pv('price_930')
+p_now  = _pv('price_now')
+high_d = _pv('high_day')
+low_d  = _pv('low_day')
+
+# --- 価格サマリー ---
+if any(v is not None for v in (p845, p900, p930, p_now)):
+    st.write('---')
+    st.subheader('価格サマリー')
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    sc1.metric('8:45', f'{p845:,.0f}' if p845 else '-')
+    sc2.metric('9:00', f'{p900:,.0f}' if p900 else '-',
+               delta=f'{p900 - p845:+,.0f}' if p900 and p845 else None)
+    sc3.metric('9:30', f'{p930:,.0f}' if p930 else '-',
+               delta=f'{p930 - p845:+,.0f}' if p930 and p845 else None)
+    sc4.metric('現在', f'{p_now:,.0f}' if p_now else '-',
+               delta=f'{p_now - p930:+,.0f}' if p_now and p930 else None)
+
+    if high_d or low_d:
+        hc1, hc2, hc3 = st.columns(3)
+        hc1.metric('日中高値', f'{high_d:,.0f}' if high_d else '-')
+        hc2.metric('日中安値', f'{low_d:,.0f}'  if low_d  else '-')
+        hc3.metric('日中値幅', f'{high_d - low_d:,.0f}' if high_d and low_d else '-')
+
+    changes = {}
+    if p845 and p900:    changes['8:45→9:00']               = p900  - p845
+    if p900 and p930:    changes['9:00→9:30']               = p930  - p900
+    if p845 and p930:    changes['8:45→9:30']               = p930  - p845
+    if p930 and high_d:  changes['9:30時点の高値からの下落幅'] = high_d - p930
+    if p930 and low_d:   changes['9:30時点の安値からの戻り幅'] = p930  - low_d
+    if p_now and high_d: changes['現在価格の高値からの下落幅'] = high_d - p_now
+    if p_now and low_d:  changes['現在価格の安値からの戻り幅'] = p_now  - low_d
+
+    if changes:
+        st.write('**価格変化幅**')
+        ch_df = pd.DataFrame(list(changes.items()), columns=['項目', '変化幅（円）'])
+        ch_df['変化幅（円）'] = ch_df['変化幅（円）'].map(lambda x: f'{x:+,.0f}')
+        st.dataframe(ch_df, use_container_width=True)
+
+# --- 判定 ---
+st.write('---')
+st.subheader('9:30判定')
+judgments, summary_tags = judge_realtime_v2(p845, p900, p930, p_now, high_d, low_d)
+for j in judgments:
+    level, msg = j
+    if level == 'success':   st.success(msg)
+    elif level == 'warning': st.warning(msg)
+    elif level == 'info':    st.info(msg)
+    else:                    st.caption(msg)
+
+# --- 総合コメント ---
+st.write('---')
+st.subheader('総合コメント')
+comment_lines = make_summary_comment(summary_tags, p930, p845, high_d, low_d, p_now)
+for line in comment_lines[:-1]:
+    st.write(f'・{line}')
+st.caption(comment_lines[-1])
+
+# --- 過去ログ & CSVダウンロード ---
+st.write('---')
+with st.expander('過去の記録を見る', expanded=False):
+    if rt_df.empty:
+        st.info('記録はまだありません。')
+    else:
+        st.dataframe(rt_df.sort_values('date', ascending=False).reset_index(drop=True),
+                     use_container_width=True)
+        csv_bytes = rt_df.sort_values('date', ascending=False).to_csv(index=False).encode('utf-8-sig')
+        st.download_button(
+            label='CSVダウンロード',
+            data=csv_bytes,
+            file_name=f'futures_monitor_{datetime.today().strftime("%Y%m%d")}.csv',
+            mime='text/csv',
+        )
